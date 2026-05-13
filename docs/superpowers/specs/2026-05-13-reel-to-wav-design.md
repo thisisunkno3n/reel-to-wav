@@ -78,7 +78,7 @@ reel-to-wav --version
 | flag                  | meaning                                                                                                                          |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `--cookies <path>`    | Netscape-format cookies file passed to `yt-dlp`. Overrides `$REEL_TO_WAV_COOKIES`. If neither is set, the download is attempted without cookies. |
-| `--verbose`           | Show full `yt-dlp` / `ffmpeg` output. Default is quiet (one start line, one success line, or one error line).                    |
+| `--verbose`           | Show full `yt-dlp` / `ffmpeg` output. Default is quiet: exactly one success line on stdout, or one error line (plus optional one-line hint) on stderr.                    |
 | `--help`, `-h`        | Print usage and exit `0`.                                                                                                        |
 | `--version`, `-V`     | Print version string `reel-to-wav 0.1.0` and exit `0`.                                                                            |
 
@@ -161,7 +161,7 @@ Verbose mode omits those flags and lets `yt-dlp` stream directly to the terminal
 After `yt-dlp` exits 0, confirm `OUT_PATH` exists and is a non-empty regular file. If not:
 `reel-to-wav: yt-dlp reported success but no WAV was written to <OUT_PATH>` and exit `6`.
 
-Before exit, remove `OUT_PATH` if it exists as a zero-byte file (cleanup is handled by the `EXIT` trap in §7.3).
+Any cleanup of `OUT_PATH` on this failure path is handled by the `EXIT` trap (§7.3), which deletes `OUT_PATH` whenever the script exits before reaching §6.7, regardless of file size.
 
 ### 6.7 Success
 
@@ -212,10 +212,14 @@ The script installs three traps:
 1. **`ERR` trap** — fires on any uncaught non-zero command under `set -e`. Prints `reel-to-wav: unexpected error at line <LINENO>` to stderr and exits `1`. This is the *only* path to exit code `1`; deliberate error paths in §6 / §7 use their own codes and `return` / `exit` directly without tripping the `ERR` trap.
 2. **`INT TERM` trap** — prints `reel-to-wav: interrupted` to stderr and exits `130`. Cleanup of any partial output is delegated to the `EXIT` trap below so there is exactly one cleanup site.
 3. **`EXIT` trap** — runs on every exit, regardless of code:
-   - If `OUT_PATH` exists *and* the script did not reach the §6.7 success block, delete it. Otherwise leave it. This covers SIGINT, `yt-dlp` failure (exit 7), verification failure (exit 6), and any `ERR`-trap exit.
-   - If the temp stderr file (§7.2) exists, delete it.
+   - If `OUT_PATH` is set and refers to an existing path, *and* the script did not reach the §6.7 success block, delete it. Otherwise leave it. This covers SIGINT, `yt-dlp` failure (exit 7), verification failure (exit 6), and any `ERR`-trap exit.
+   - If the temp stderr file (§7.2) variable is set and the file exists, delete it.
 
-A simple `SCRIPT_SUCCEEDED=0` flag is flipped to `1` only at the start of §6.7 so the `EXIT` trap can distinguish success from any failure.
+Both cleanup branches must tolerate either variable being **unset** (the script runs under `set -u`, so the trap uses `${OUT_PATH:-}` / `${YTDLP_STDERR:-}` and a defensive `[[ -n "$VAR" && -e "$VAR" ]]` guard).
+
+`OUT_PATH` and `YTDLP_STDERR` are initialized to the empty string at the top of the script so the trap is safe even if it fires before §6.4 / §7.2 set them.
+
+A simple `SCRIPT_SUCCEEDED=0` flag (also initialized at the top) is flipped to `1` only at the start of §6.7 so the `EXIT` trap can distinguish success from any failure.
 
 ### 7.4 No retries
 
