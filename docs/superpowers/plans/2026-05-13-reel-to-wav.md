@@ -393,6 +393,10 @@ source "$HERE/lib/assert.sh"
 # Source the script without executing main.
 # shellcheck source=../reel-to-wav
 source "$ROOT/reel-to-wav"
+# The script's `set -e` would otherwise stay on inside this test and cause
+# expected non-zero returns from helpers to abort the file. Tests do their
+# own pass/fail via assert_*, so disable -e here.
+set +e
 
 # valid_cases: url|expected_shortcode
 valid_cases=(
@@ -548,6 +552,25 @@ rc="${rc_out%%$'\n'*}"
 msg="${rc_out#*$'\n'}"
 assert_exit_code "$rc" 2 "cookies path missing"
 assert_contains "$msg" "cookies file not found or unreadable: /no/such/file" "cookies-missing msg"
+
+# $REEL_TO_WAV_COOKIES env-var fallback should also be checked for readability
+rc=0
+out=$(REEL_TO_WAV_COOKIES=/no/such/file "$SCRIPT" 'https://www.instagram.com/reel/Cxyz123/' 2>&1) || rc=$?
+assert_exit_code "$rc" 2 "env-var cookies path missing"
+assert_contains "$out" "cookies file not found or unreadable: /no/such/file" "env-var cookies-missing msg"
+
+# --cookies overrides the env var (we can verify by pointing env at a file that
+# would fail and flag at one that exists; the flag must win and not error).
+COOKIES_OK="$(mktemp -t reel-to-wav-cookies.XXXXXX)"
+rc=0
+# We can't run the full pipeline here (no yt-dlp stub in this test), so we just
+# verify that parse_args does NOT exit 2 when the flag points at an existing
+# file even though env points at a bad one. The script will then proceed and
+# fail later for a different reason (missing dep / yt-dlp), which is fine —
+# we only care that exit code is NOT 2.
+out=$(REEL_TO_WAV_COOKIES=/no/such/file PATH=/usr/bin:/bin "$SCRIPT" --cookies "$COOKIES_OK" 'https://www.instagram.com/reel/Cxyz123/' 2>&1) || rc=$?
+[[ "$rc" -ne 2 ]] || { echo "FAIL: --cookies should override env-var; got exit 2" >&2; exit 1; }
+rm -f "$COOKIES_OK"
 
 report
 ```
@@ -710,14 +733,7 @@ main() {
 }
 ```
 
-- [ ] **Step 4: Run tests**
-
-```bash
-bash tests/run_all.sh
-```
-**Expected:** all green. (Note: the smoke test still uses `"$SCRIPT"` with no URL; it expects exit 0 from the stub. Update the smoke test's expectation here.)
-
-- [ ] **Step 5: Update `tests/test_smoke.sh` expectation**
+- [ ] **Step 4: Update `tests/test_smoke.sh` expectation first** (parse_args now exits 2 on no-args, which would break the old smoke assertion)
 
 Replace the smoke test's call:
 
@@ -727,10 +743,16 @@ rc=0
 assert_exit_code "$rc" 2 "no args should exit 2 (usage error)"
 ```
 
-- [ ] **Step 6: Re-run all tests and commit**
+- [ ] **Step 5: Run all tests**
 
 ```bash
 bash tests/run_all.sh
+```
+**Expected:** all green.
+
+- [ ] **Step 6: Commit**
+
+```bash
 git add -A
 git commit -m "feat: preflight check for yt-dlp and ffmpeg"
 ```
@@ -759,6 +781,8 @@ ROOT="$(cd "$HERE/.." && pwd)"
 source "$HERE/lib/assert.sh"
 # shellcheck source=../reel-to-wav
 source "$ROOT/reel-to-wav"
+# See test_url_validation.sh for the rationale.
+set +e
 
 setup() {
   TMP="$(mktemp -d -t reel-to-wav-test.XXXXXX)"
@@ -883,8 +907,23 @@ make_stub_dir() {
 # Usage: make_yt_dlp_stub <dir> <exit_code> [stderr_text] [write_file? 1|0]
 # When write_file=1, the stub creates the file passed via -o so that
 # verification in the real script passes.
+#
+# stderr_text is bake-in to the stub at generation time (quote-safe via %q)
+# rather than referenced as a runtime variable inside the stub, because the
+# stub runs in a fresh shell that does not inherit local() variables.
 make_yt_dlp_stub() {
   local dir="$1" exit_code="$2" stderr_text="${3:-}" write_file="${4:-0}"
+
+  local stderr_line=""
+  if [[ -n "$stderr_text" ]]; then
+    stderr_line="$(printf 'printf %%s\\n %q >&2' "$stderr_text")"
+  fi
+
+  local write_line=""
+  if [[ "$write_file" -eq 1 ]]; then
+    write_line='[[ -n "$out_path" ]] && printf fake-wav-bytes > "$out_path"'
+  fi
+
   cat >"$dir/yt-dlp" <<EOF
 #!/usr/bin/env bash
 out_path=""
@@ -895,12 +934,8 @@ while [[ \$# -gt 0 ]]; do
     *) shift;;
   esac
 done
-if [[ -n "\$stderr_text" ]]; then
-  printf '%s\n' "$stderr_text" >&2
-fi
-if [[ "$write_file" -eq 1 && -n "\$out_path" ]]; then
-  printf 'fake-wav-bytes' > "\$out_path"
-fi
+$stderr_line
+$write_line
 exit $exit_code
 EOF
   chmod +x "$dir/yt-dlp"
@@ -970,7 +1005,10 @@ download() {
   if [[ "$ARG_VERBOSE" -eq 0 ]]; then
     args+=(--quiet --no-warnings --no-progress)
   fi
-  if [[ -n "$ARG_COOKIES" ]]; then
+  # Spec §6.5: include --cookies only when a value is set.
+  # Equivalent to ${ARG_COOKIES:+--cookies "$ARG_COOKIES"}, but expressed as an
+  # array append for clarity inside this builder.
+  if [[ -n "${ARG_COOKIES:-}" ]]; then
     args+=(--cookies "$ARG_COOKIES")
   fi
   args+=(-o "$OUT_PATH" -- "$ARG_URL")
@@ -1215,6 +1253,7 @@ emit_hint() {
   elif grep -E -i -m 1 'HTTP Error 404|does not exist' "$YTDLP_STDERR" >/dev/null; then
     err "Hint: the Reel may be private, deleted, or geo-restricted."
   fi
+  return 0
 }
 ```
 
@@ -1278,7 +1317,13 @@ rights to (your own account, ideally) for the live test.
 
 ## Offline rows
 
-- [ ] **2. Unexpected error (exit 1).** Temporarily make `~/Downloads` unwritable: `chmod a-w ~/Downloads`. Run the happy path. Expect `reel-to-wav: unexpected error at line <N>` on stderr and exit 1. Restore with `chmod u+w ~/Downloads`.
+- [ ] **2. Unexpected error (exit 1).** Force `mktemp` inside the script to fail by pointing `TMPDIR` at an unwritable path, e.g.:
+  ```
+  mkdir -p /tmp/reel-noperm && chmod 000 /tmp/reel-noperm
+  TMPDIR=/tmp/reel-noperm reel-to-wav '<public-reel-url>'
+  ```
+  Expect `reel-to-wav: unexpected error at line <N>` on stderr and exit 1. Restore: `chmod 755 /tmp/reel-noperm && rmdir /tmp/reel-noperm`.
+  Note: this exit is best-effort; the exact code can vary by macOS bash patchlevel. If you observe a different code, document it in the sign-off section below.
 
 - [ ] **3a. No args (exit 2).** `reel-to-wav` → `reel-to-wav: expected exactly one Instagram Reel URL`.
 - [ ] **3b. Unknown flag (exit 2).** `reel-to-wav --foo '<url>'` → `reel-to-wav: unknown flag: --foo`.
