@@ -90,17 +90,17 @@ reel-to-wav --version
 
 ### 5.5 Exit codes
 
-| code | meaning                                                                       |
-| ---- | ----------------------------------------------------------------------------- |
-| 0    | success                                                                       |
-| 1    | unexpected/unknown error                                                      |
-| 2    | bad CLI usage                                                                 |
-| 3    | missing dependency (`yt-dlp` or `ffmpeg` not on `$PATH`)                       |
-| 4    | URL did not match the Instagram Reel pattern                                  |
-| 5    | output path collision could not be resolved within 99 attempts                |
-| 6    | `yt-dlp` returned `0` but no WAV was written                                  |
-| 7    | `yt-dlp` failed (auth, network, extractor broken, etc.); its raw code is shown only in `--verbose` |
-| 130  | interrupted by `SIGINT` (Ctrl-C); partial output deleted                       |
+| code | meaning                                                                       | trigger path (where in §6 / §7 this is emitted)                                       |
+| ---- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 0    | success                                                                       | §6.7 after verification passes                                                        |
+| 1    | uncaught shell error                                                          | `set -e` / `ERR` trap fires for any unanticipated failure (disk full, permission denied on `~/Downloads`, mv/rm failure during collision-suffix loop, etc.). Triggered exclusively via the trap — code paths that have a more specific exit code use that one instead. |
+| 2    | bad CLI usage                                                                 | §6.1: zero or 2+ positionals; unknown flag; flag-shaped token appearing after the positional URL; cookies path resolved but file missing or unreadable |
+| 3    | missing dependency (`yt-dlp` or `ffmpeg` not on `$PATH`)                       | §6.2 preflight                                                                       |
+| 4    | URL did not match the Instagram Reel pattern                                  | §6.3 validation                                                                       |
+| 5    | output path collision could not be resolved within 99 attempts                | §6.4 collision loop exhaustion                                                        |
+| 6    | `yt-dlp` returned `0` but no WAV was written                                  | §6.6 verification failure                                                             |
+| 7    | `yt-dlp` failed (auth, network, extractor broken, etc.); its raw code is shown only in `--verbose` | §6.5: any non-zero exit from `yt-dlp`                                                  |
+| 130  | interrupted by `SIGINT` (Ctrl-C); partial output deleted                       | §7.3 signal trap                                                                      |
 
 ## 6. Behavior & data flow
 
@@ -112,9 +112,13 @@ reel-to-wav 'https://www.instagram.com/reel/Cxyz123/'
 
 ### 6.1 Argument parsing
 
-- Flags are accepted in any order before the positional URL.
+- Flags are accepted in any order **before** the positional URL.
+- Once the positional URL has been consumed, any subsequent token that begins with `-` (other than a bare `-`, which is invalid in v1) is a usage error: `reel-to-wav: unexpected argument after URL: <token>` and exit `2`.
+- An unknown flag before the URL (e.g., `--foo`) is a usage error: `reel-to-wav: unknown flag: <flag>` followed by the usage line, and exit `2`.
+- Zero or 2+ positional arguments → `reel-to-wav: expected exactly one Instagram Reel URL` followed by the usage line, and exit `2`.
 - Resolve cookies path: `--cookies` value, else `$REEL_TO_WAV_COOKIES`, else unset.
-- If a cookies path is resolved but the file does not exist or is not readable → error message + exit `2`.
+- If a cookies path is resolved but the file does not exist or is not readable:
+  `reel-to-wav: cookies file not found or unreadable: <path>` and exit `2`.
 
 ### 6.2 Preflight
 
@@ -125,6 +129,7 @@ reel-to-wav 'https://www.instagram.com/reel/Cxyz123/'
 
 - Regex: `^https?://(www\.)?instagram\.com/(reel|reels|p)/([A-Za-z0-9_-]+)/?(\?.*)?$`
 - Captures the shortcode in group 3.
+- The `/p/` path is accepted because Instagram frequently shares Reels under both `/reel/<code>` and `/p/<code>` URLs, and `yt-dlp` handles both. If the URL points to a `/p/` post that does not actually contain Reel-style video, the resulting failure surfaces as exit `7` (yt-dlp error), not exit `4`. This is intentional: we validate URL **shape**, not content.
 - On miss: `reel-to-wav: not an Instagram Reel URL: <url>` and exit `4`.
 
 ### 6.4 Output path
@@ -153,7 +158,10 @@ Verbose mode omits those flags and lets `yt-dlp` stream directly to the terminal
 
 ### 6.6 Verification
 
-After `yt-dlp` exits 0, confirm `OUT_PATH` exists and is non-empty. If not → exit `6`.
+After `yt-dlp` exits 0, confirm `OUT_PATH` exists and is a non-empty regular file. If not:
+`reel-to-wav: yt-dlp reported success but no WAV was written to <OUT_PATH>` and exit `6`.
+
+Before exit, remove `OUT_PATH` if it exists as a zero-byte file (cleanup is handled by the `EXIT` trap in §7.3).
 
 ### 6.7 Success
 
@@ -181,22 +189,33 @@ After printing the generic line:
 reel-to-wav: download failed (yt-dlp exit <N>). Re-run with --verbose for details.
 ```
 
-Scan the captured stderr once and append **at most one** hint:
+Scan the captured stderr once with `grep -E -i -m 1` against each pattern in the table below, in order, and append **at most one** hint (the first pattern that matches wins; subsequent patterns are not tried).
 
-| pattern (case-insensitive)                            | hint                                                                                          |
-| ------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `login required` \| `rate-limit` \| `HTTP Error 401\|403` | `Hint: this Reel may require login. Try --cookies <path> or set $REEL_TO_WAV_COOKIES.`         |
-| `Unsupported URL` \| `Unable to extract`               | `Hint: yt-dlp's Instagram extractor may be out of date. Try: brew upgrade yt-dlp`             |
-| `HTTP Error 404` \| `does not exist`                   | `Hint: the Reel may be private, deleted, or geo-restricted.`                                  |
+The pattern column is a single extended regular expression. The literal pipe `|` inside that regex is the alternation operator.
 
-If no pattern matches, no hint is appended. The temp stderr file is deleted at the end of the run.
+| order | extended regex (case-insensitive)                                   | hint                                                                                          |
+| ----- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| 1     | `login required\|rate.?limit\|HTTP Error (401\|403)`                  | `Hint: this Reel may require login. Try --cookies <path> or set $REEL_TO_WAV_COOKIES.`         |
+| 2     | `Unsupported URL\|Unable to extract`                                  | `Hint: yt-dlp's Instagram extractor may be out of date. Try: brew upgrade yt-dlp`             |
+| 3     | `HTTP Error 404\|does not exist`                                      | `Hint: the Reel may be private, deleted, or geo-restricted.`                                  |
 
-In `--verbose` mode the stderr stream is not intercepted; `yt-dlp`'s native output is the diagnostic.
+If no pattern matches, no hint is appended.
 
-### 7.3 Signal handling
+**Temp file mechanism.** The captured stderr lives in a file created via `mktemp -t reel-to-wav.XXXXXX`. The path is stored in a script-local variable. An `EXIT` trap (§7.3) unconditionally removes this file regardless of exit code.
 
-- A `trap` on `INT TERM` deletes a partially-written output file (if it exists) and exits `130`.
-- The temp stderr file is also removed by an `EXIT` trap regardless of exit code.
+In `--verbose` mode the stderr stream is not intercepted; `yt-dlp`'s native output is the diagnostic, and no temp file is created.
+
+### 7.3 Traps & partial-file cleanup
+
+The script installs three traps:
+
+1. **`ERR` trap** — fires on any uncaught non-zero command under `set -e`. Prints `reel-to-wav: unexpected error at line <LINENO>` to stderr and exits `1`. This is the *only* path to exit code `1`; deliberate error paths in §6 / §7 use their own codes and `return` / `exit` directly without tripping the `ERR` trap.
+2. **`INT TERM` trap** — prints `reel-to-wav: interrupted` to stderr and exits `130`. Cleanup of any partial output is delegated to the `EXIT` trap below so there is exactly one cleanup site.
+3. **`EXIT` trap** — runs on every exit, regardless of code:
+   - If `OUT_PATH` exists *and* the script did not reach the §6.7 success block, delete it. Otherwise leave it. This covers SIGINT, `yt-dlp` failure (exit 7), verification failure (exit 6), and any `ERR`-trap exit.
+   - If the temp stderr file (§7.2) exists, delete it.
+
+A simple `SCRIPT_SUCCEEDED=0` flag is flipped to `1` only at the start of §6.7 so the `EXIT` trap can distinguish success from any failure.
 
 ### 7.4 No retries
 
@@ -213,13 +232,21 @@ v1 does not retry on failure. Users re-run. This is intentional to keep failure 
 
 ### 8.2 Manual
 
-- `tests/manual.md` — checklist run on first build and whenever `yt-dlp` is upgraded:
-  - Public Reel URL → WAV produced in `~/Downloads`.
-  - Bad URL → exit 4, expected message.
-  - Missing dep simulation (`PATH=/usr/bin:/bin reel-to-wav ...`) → exit 3.
-  - `--cookies <file>` → cookies forwarded; verify via a Reel that requires login.
-  - `--verbose` → full `yt-dlp` output shown.
-  - Ctrl-C mid-download → no leftover `.wav` in `~/Downloads`.
+`tests/manual.md` is a checklist run on first build and whenever `yt-dlp` is upgraded. It covers every exit code in §5.5:
+
+| # | scenario                                                                                              | expected exit | expected behavior                                                                                   |
+| - | ----------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------- |
+| 1 | Public Reel URL                                                                                        | 0             | WAV produced at `~/Downloads/reel-<shortcode>.wav`; success line on stdout                          |
+| 2 | Trigger `ERR` trap (e.g., run with `~/Downloads` removed or read-only)                                 | 1             | `reel-to-wav: unexpected error at line <N>` on stderr                                                |
+| 3 | No args / two args / unknown flag / flag after URL / cookies path that doesn't exist                   | 2             | matching stderr message from §6.1 + usage line                                                       |
+| 4 | Missing dep simulation: `PATH=/usr/bin:/bin reel-to-wav <url>`                                         | 3             | `reel-to-wav: missing dependency '<name>'. Install with: brew install yt-dlp ffmpeg`                  |
+| 5 | Bad URL (TikTok URL, empty string, malformed)                                                          | 4             | `reel-to-wav: not an Instagram Reel URL: <url>`                                                      |
+| 6 | Force collision overflow: pre-create `reel-<shortcode>.wav` through `reel-<shortcode> (99).wav`        | 5             | `reel-to-wav: too many existing files for shortcode <code> in ~/Downloads`                            |
+| 7 | Force verification failure: replace `yt-dlp` on `PATH` with a stub that exits 0 but writes nothing     | 6             | `reel-to-wav: yt-dlp reported success but no WAV was written to <OUT_PATH>`                          |
+| 8 | Real `yt-dlp` failure: known-bad Reel URL (private/deleted), or replace `yt-dlp` with a stub `exit 1`  | 7             | generic failure line + one hint when stderr matches §7.2; in `--verbose` mode, full output shown    |
+| 9 | Ctrl-C mid-download                                                                                    | 130           | `reel-to-wav: interrupted` on stderr; no leftover `.wav` in `~/Downloads`                            |
+| 10 | `--cookies <file>`                                                                                    | 0             | `yt-dlp` invocation includes `--cookies <file>` (verify with `--verbose`)                            |
+| 11 | `--verbose`                                                                                            | 0             | Full `yt-dlp` output visible on stderr/stdout                                                        |
 
 ### 8.3 Not tested in v1
 
@@ -233,6 +260,35 @@ v1 does not retry on failure. Users re-run. This is intentional to keep failure 
 - Header: `set -euo pipefail; IFS=$'\n\t'`.
 - The script should be runnable directly (`./reel-to-wav <url>`) as well as via a `$PATH` install.
 - Version string is hardcoded in the script (no separate version file in v1).
+- The `--help` / `-h` output is exactly:
+
+  ```
+  Usage: reel-to-wav [--cookies <path>] [--verbose] <instagram-reel-url>
+         reel-to-wav --help
+         reel-to-wav --version
+
+  Downloads an Instagram Reel's audio to ~/Downloads as a WAV.
+
+  Options:
+    --cookies <path>   Netscape-format cookies file (overrides $REEL_TO_WAV_COOKIES).
+    --verbose          Show full yt-dlp / ffmpeg output.
+    -h, --help         Show this help and exit.
+    -V, --version      Show version and exit.
+
+  Environment:
+    REEL_TO_WAV_COOKIES   Default cookies file path when --cookies is not given.
+
+  Output:
+    ~/Downloads/reel-<shortcode>.wav
+    On collision, suffixed " (2)", " (3)", … up to " (99)".
+
+  Exit codes: 0 success, 1 unexpected error, 2 bad usage, 3 missing dep,
+  4 not an IG Reel URL, 5 collision overflow, 6 no file written,
+  7 yt-dlp failed, 130 interrupted.
+  ```
+
+- The "one start line" referenced for default (quiet) mode in §6.7 is intentionally **not** printed — quiet mode prints only the success line on stdout, or an error line on stderr. (Earlier drafts mentioned a start line; the canonical behavior is "one success line or one error line, nothing else.")
+- Any intentional `shellcheck` warning suppressions live **inline** in the script using `# shellcheck disable=<code> # <rationale>` comments. The README does not maintain a duplicate list.
 
 ## 10. Open questions
 
@@ -247,8 +303,11 @@ None blocking v1. Possible v1.1 follow-ups (not in scope):
 
 v1 ships when all of the following are true:
 
-1. `reel-to-wav <public-reel-url>` produces a playable `.wav` in `~/Downloads` with the documented filename, on a fresh checkout with `brew install yt-dlp ffmpeg`.
-2. All §5.5 exit codes are reachable and observed in `tests/manual.md`.
+1. `reel-to-wav <public-reel-url>` produces an output file in `~/Downloads` with the documented filename, on a fresh checkout with `brew install yt-dlp ffmpeg`. The file is verified by:
+   - non-zero size, **and**
+   - `file <out>` identifies it as `RIFF (little-endian) data, WAVE audio` (or equivalent), **and**
+   - `ffprobe -hide_banner <out>` exits 0 and reports at least one audio stream.
+2. Every exit code in §5.5 is reachable and is observed during execution of the `tests/manual.md` checklist (rows 1–11 in §8.2 map 1:1 to codes 0, 1, 2, 3, 4, 5, 6, 7, 130, plus rows 10–11 which exercise auxiliary success paths).
 3. `tests/test_url_validation.sh` passes with no network access.
 4. README documents install, usage, env var, cookies workflow, and troubleshooting hints.
-5. The script passes `shellcheck -s bash` with no warnings, or any warnings are documented and intentional.
+5. The script passes `shellcheck -s bash` with no warnings, or any warning has an inline `# shellcheck disable=<code> # <rationale>` comment.
