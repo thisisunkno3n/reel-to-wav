@@ -916,7 +916,9 @@ make_yt_dlp_stub() {
 
   local stderr_line=""
   if [[ -n "$stderr_text" ]]; then
-    stderr_line="$(printf 'printf %%s\\n %q >&2' "$stderr_text")"
+    # Bake into the stub as: echo <quoted-text> >&2
+    # echo adds a real trailing newline; %q safely escapes spaces/quotes/etc.
+    stderr_line="echo $(printf '%q' "$stderr_text") >&2"
   fi
 
   local write_line=""
@@ -976,8 +978,8 @@ run_with_stubs() {
 # happy path: stub succeeds and writes the file -> exit 0, success line, file present
 HOME_DIR="$(mktemp -d -t reel-to-wav-home.XXXXXX)"; mkdir -p "$HOME_DIR/Downloads"
 STUB="$(make_stub_dir)"; make_yt_dlp_stub "$STUB" 0 "" 1
-out="$(run_with_stubs "$STUB" "$HOME_DIR" "$URL")"
-rc=0; run_with_stubs "$STUB" "$HOME_DIR" "$URL" >/dev/null 2>&1 || rc=$?
+rc=0
+out="$(run_with_stubs "$STUB" "$HOME_DIR" "$URL")" || rc=$?
 assert_exit_code "$rc" 0 "happy path exit"
 assert_contains "$out" "Saved: $HOME_DIR/Downloads/reel-Cxyz123.wav" "success line"
 assert_file_exists "$HOME_DIR/Downloads/reel-Cxyz123.wav" "wav present"
@@ -1213,7 +1215,7 @@ STUB="$(mktemp -d -t reel-to-wav-stub.XXXXXX)"
 cat >"$STUB/yt-dlp" <<'YT'
 #!/usr/bin/env bash
 trap 'exit 130' INT
-sleep 5
+sleep 1
 YT
 chmod +x "$STUB/yt-dlp"
 cat >"$STUB/ffmpeg" <<'FF'
@@ -1322,7 +1324,7 @@ rights to (your own account, ideally) for the live test.
   mkdir -p /tmp/reel-noperm && chmod 000 /tmp/reel-noperm
   TMPDIR=/tmp/reel-noperm reel-to-wav '<public-reel-url>'
   ```
-  Expect `reel-to-wav: unexpected error at line <N>` on stderr and exit 1. Restore: `chmod 755 /tmp/reel-noperm && rmdir /tmp/reel-noperm`.
+  Expect `reel-to-wav: unexpected error at line <N>` on stderr and exit 1. Restore: `chmod 755 /tmp/reel-noperm && rm -rf /tmp/reel-noperm`.
   Note: this exit is best-effort; the exact code can vary by macOS bash patchlevel. If you observe a different code, document it in the sign-off section below.
 
 - [ ] **3a. No args (exit 2).** `reel-to-wav` → `reel-to-wav: expected exactly one Instagram Reel URL`.
